@@ -80,6 +80,8 @@ function compression (options) {
 
   return function compression (req, res, next) {
     var ended = false
+    var rawEnded = false
+    var endCallback = null
     var length
     var listeners = []
     var stream
@@ -98,9 +100,14 @@ function compression (options) {
 
     // proxy
 
-    res.write = function write (chunk, encoding) {
+    res.write = function write (chunk, encoding, callback) {
       if (ended) {
         return false
+      }
+
+      if (typeof encoding === 'function') {
+        callback = encoding
+        encoding = undefined
       }
 
       if (!headersSent(res)) {
@@ -108,13 +115,22 @@ function compression (options) {
       }
 
       return stream
-        ? stream.write(toBuffer(chunk, encoding))
-        : _write.call(this, chunk, encoding)
+        ? stream.write(toBuffer(chunk, encoding), encoding, callback)
+        : _write.call(this, chunk, encoding, callback)
     }
 
-    res.end = function end (chunk, encoding) {
+    res.end = function end (chunk, encoding, callback) {
       if (ended) {
         return false
+      }
+
+      if (typeof chunk === 'function') {
+        callback = chunk
+        chunk = undefined
+        encoding = undefined
+      } else if (typeof encoding === 'function') {
+        callback = encoding
+        encoding = undefined
       }
 
       if (!headersSent(res)) {
@@ -126,17 +142,28 @@ function compression (options) {
         this.writeHead(this.statusCode)
       }
 
+      ended = true
+
       if (!stream) {
-        return _end.call(this, chunk, encoding)
+        return endRawResponse(chunk, encoding, callback)
       }
 
-      // mark ended
-      ended = true
+      endCallback = typeof callback === 'function' ? callback : null
 
       // write Buffer for Node.js 0.8
       return chunk
         ? stream.end(toBuffer(chunk, encoding))
         : stream.end()
+    }
+
+    function endRawResponse (chunk, encoding, callback) {
+      if (rawEnded) {
+        return false
+      }
+
+      rawEnded = true
+
+      return _end.call(res, chunk, encoding, callback)
     }
 
     res.on = function on (type, listener) {
@@ -168,6 +195,7 @@ function compression (options) {
     // handle on some Node.js versions.
     _on.call(res, 'close', function onResponseClose () {
       closed = true
+      endCallback = null
       destroy(stream)
     })
 
@@ -254,7 +282,14 @@ function compression (options) {
       })
 
       stream.on('end', function onStreamEnd () {
-        _end.call(res)
+        if (closed) {
+          endCallback = null
+          return
+        }
+
+        var callback = endCallback
+        endCallback = null
+        endRawResponse(null, null, callback)
       })
 
       _on.call(res, 'drain', function onResponseDrain () {

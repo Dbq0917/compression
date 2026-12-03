@@ -241,6 +241,21 @@ describe('compression()', function () {
       })
   })
 
+  describe('response completion hooks', function () {
+    it('should forward callbacks once for normal and early closed compressed responses', function (done) {
+      this.timeout(10000)
+
+      runNormalCompletionHookScenario(function (err) {
+        if (err) {
+          done(err)
+          return
+        }
+
+        runEarlyCloseCompletionHookScenario(done)
+      })
+    })
+  })
+
   it('should back-pressure when compressed', function (done) {
     var buf
     var cb = after(2, done)
@@ -1136,6 +1151,172 @@ function assertDestroyedOnClose (createName, acceptEncoding, done) {
     })
     .on('error', function () {})
     .end()
+}
+
+function runNormalCompletionHookScenario (callback) {
+  var writeCallbackCount = 0
+  var endCallbackCount = 0
+  var clientBodyComplete = false
+  var serverComplete = false
+  var settled = false
+  var payload = Buffer.alloc(4096, 'compression-hook-payload')
+  var server = createServer({ threshold: 0 }, function (req, res) {
+    res.setHeader('Content-Type', 'text/plain')
+
+    res.write(payload, function onWriteCallback (err) {
+      if (err) {
+        finish(err)
+        return
+      }
+
+      writeCallbackCount++
+    })
+
+    res.end(payload, function onEndCallback (err) {
+      if (err) {
+        finish(err)
+        return
+      }
+
+      endCallbackCount++
+      serverComplete = true
+      checkCompletion()
+    })
+
+    assert.strictEqual(res.end(), false)
+  })
+
+  server.listen(0, '127.0.0.1', function onServerListen () {
+    var request = http.request({
+      host: '127.0.0.1',
+      port: server.address().port,
+      headers: { 'Accept-Encoding': 'gzip' }
+    }, function onResponse (response) {
+      var chunks = []
+
+      assert.strictEqual(response.statusCode, 200)
+      assert.strictEqual(response.headers['content-encoding'], 'gzip')
+
+      response.on('data', function onData (chunk) {
+        chunks.push(chunk)
+      })
+
+      response.on('end', function onResponseEnd () {
+        zlib.gunzip(Buffer.concat(chunks), function onGunzip (err, body) {
+          if (err) {
+            finish(err)
+            return
+          }
+
+          assert.strictEqual(body.length, payload.length * 2)
+          assert.ok(body.equals(Buffer.concat([payload, payload])))
+          clientBodyComplete = true
+          checkCompletion()
+        })
+      })
+
+      response.on('error', finish)
+    })
+
+    request.on('error', finish)
+    request.end()
+  })
+
+  function checkCompletion () {
+    if (!clientBodyComplete || !serverComplete) {
+      return
+    }
+
+    var assertionError = null
+    try {
+      assert.strictEqual(writeCallbackCount, 1)
+      assert.strictEqual(endCallbackCount, 1)
+    } catch (err) {
+      assertionError = err
+    }
+
+    finish(assertionError)
+  }
+
+  function finish (err) {
+    if (settled) {
+      return
+    }
+
+    settled = true
+    server.close(function onServerClose (closeErr) {
+      callback(err || closeErr)
+    })
+  }
+}
+
+function runEarlyCloseCompletionHookScenario (callback) {
+  var endCallbackCount = 0
+  var responseClosed = false
+  var settled = false
+  var checkTimer = null
+  var safetyTimer = null
+  var server = createServer({ threshold: 0 }, function (req, res) {
+    res.setHeader('Content-Type', 'text/plain')
+
+    res.once('close', function onResponseClose () {
+      responseClosed = true
+      checkTimer = setTimeout(function onEarlyCloseCheck () {
+        var assertionError = null
+
+        try {
+          assert.strictEqual(endCallbackCount, 0, 'completion callback must not run after early close')
+          assert.strictEqual(responseClosed, true)
+        } catch (err) {
+          assertionError = err
+        }
+
+        finish(assertionError)
+      }, 200)
+    })
+
+    res.end(crypto.randomBytes(4 * 1024 * 1024), function onEndCallback () {
+      endCallbackCount++
+      finish(new Error('completion callback was invoked after the client closed early'))
+    })
+  })
+
+  safetyTimer = setTimeout(function onSafetyTimeout () {
+    finish(new Error('timed out waiting for the early close response'))
+  }, 5000)
+
+  server.listen(0, '127.0.0.1', function onServerListen () {
+    var request = http.request({
+      host: '127.0.0.1',
+      port: server.address().port,
+      headers: { 'Accept-Encoding': 'gzip' }
+    }, function onResponse (response) {
+      assert.strictEqual(response.headers['content-encoding'], 'gzip')
+
+      response.once('data', function onFirstData () {
+        response.destroy()
+      })
+
+      response.on('error', function noop () {})
+    })
+
+    request.on('error', function noop () {})
+    request.end()
+  })
+
+  function finish (err) {
+    if (settled) {
+      return
+    }
+
+    settled = true
+    clearTimeout(checkTimer)
+    clearTimeout(safetyTimer)
+
+    server.close(function onServerClose (closeErr) {
+      callback(err || closeErr)
+    })
+  }
 }
 
 // Wrap the stream's cleanup methods so a test can observe that the middleware
