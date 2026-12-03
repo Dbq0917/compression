@@ -20,9 +20,13 @@ var bytes = require('bytes')
 var compressible = require('compressible')
 var debug = require('debug')('compression')
 var destroy = require('destroy')
+var http = require('http')
 var onHeaders = require('on-headers')
 var vary = require('vary')
 var zlib = require('zlib')
+
+var ResponseCache = require('./lib/cache')
+var admission = require('./lib/admission')
 
 /**
  * Module exports.
@@ -30,6 +34,7 @@ var zlib = require('zlib')
 
 module.exports = compression
 module.exports.filter = shouldCompress
+module.exports.ResponseCache = ResponseCache
 
 /**
  * @const
@@ -48,6 +53,12 @@ var PREFERRED_ENCODING = hasBrotliSupport ? ['br', 'gzip'] : ['gzip']
 var encodingSupported = ['gzip', 'deflate', 'identity', 'br']
 
 /**
+ * Default maximum total size of the compressed response cache, in bytes.
+ * @private
+ */
+var DEFAULT_CACHE_MAX_BYTES = 128 * 1024 * 1024
+
+/**
  * Compress response data with gzip / deflate.
  *
  * @param {Object} [options]
@@ -58,6 +69,13 @@ var encodingSupported = ['gzip', 'deflate', 'identity', 'br']
 function compression (options) {
   var opts = options || {}
   var optsBrotli = {}
+
+  // shared cache ledger for every response traversing this middleware
+  var cacheMaxBytes = bytes.parse(opts.cacheMaxBytes)
+  if (cacheMaxBytes == null) {
+    cacheMaxBytes = DEFAULT_CACHE_MAX_BYTES
+  }
+  var cache = opts.cache || new ResponseCache(cacheMaxBytes)
 
   if (hasBrotliSupport) {
     Object.assign(optsBrotli, opts.brotli)
@@ -84,16 +102,57 @@ function compression (options) {
     var listeners = []
     var stream
     var closed = false
+    var key
+    var cachedChunks
+    var servedFromCache = false
+    var queuedWrites = []
+    var queuedEnd = false
+    var queuedEndChunk
+    var queuedEndEncoding
+    var mode = 'pending' // pending | passthrough | compress | buffered | hit
 
     var _end = res.end
     var _on = res.on
     var _write = res.write
+    var _writeHead = http.ServerResponse.prototype.writeHead
+
+    function flushHead () {
+      if (!headersSent(res)) {
+        _writeHead.call(res, res.statusCode, res.getHeaders())
+      }
+    }
 
     // flush
     res.flush = function flush () {
       if (stream) {
         stream.flush()
       }
+    }
+
+    function flushQueued () {
+      for (var i = 0; i < queuedWrites.length; i++) {
+        stream.write(toBuffer(queuedWrites[i][0], queuedWrites[i][1]))
+      }
+      queuedWrites = []
+
+      if (queuedEnd) {
+        ended = true
+        if (queuedEndChunk) {
+          stream.end(toBuffer(queuedEndChunk, queuedEndEncoding))
+        } else {
+          stream.end()
+        }
+      }
+    }
+
+    function negotiateMethod () {
+      var negotiator = new Negotiator(req)
+      var negotiated = negotiator.encoding(SUPPORTED_ENCODING, PREFERRED_ENCODING)
+      if (!req.headers['accept-encoding'] &&
+        encodingSupported.indexOf(enforceEncoding) !== -1) {
+        negotiated = enforceEncoding
+      }
+      return negotiated
     }
 
     // proxy
@@ -103,8 +162,21 @@ function compression (options) {
         return false
       }
 
-      if (!headersSent(res)) {
-        this.writeHead(this.statusCode)
+      if (servedFromCache) {
+        return true
+      }
+
+      if (mode === 'pending' && !headersSent(res)) {
+        prepareHead.call(this)
+      }
+
+      if (servedFromCache) {
+        return true
+      }
+
+      if (mode === 'buffered') {
+        queuedWrites.push([chunk, encoding])
+        return true
       }
 
       return stream
@@ -117,13 +189,26 @@ function compression (options) {
         return false
       }
 
-      if (!headersSent(res)) {
-        // estimate the length
+      if (servedFromCache) {
+        return false
+      }
+
+      if (mode === 'pending' && !headersSent(res)) {
         if (!this.getHeader('Content-Length')) {
           length = chunkLength(chunk, encoding)
         }
+        prepareHead.call(this)
+      }
 
-        this.writeHead(this.statusCode)
+      if (servedFromCache) {
+        return false
+      }
+
+      if (mode === 'buffered') {
+        queuedEnd = true
+        queuedEndChunk = chunk
+        queuedEndEncoding = encoding
+        return res
       }
 
       if (!stream) {
@@ -137,6 +222,23 @@ function compression (options) {
       return chunk
         ? stream.end(toBuffer(chunk, encoding))
         : stream.end()
+    }
+
+    // Runs the header decision logic. For a cacheable representation the
+    // raw response head is held until compression finishes; otherwise the
+    // real writeHead flushes immediately and on-headers runs the same logic.
+    function prepareHead () {
+      var method = negotiateMethod()
+      var prospectiveKey = method && method !== 'identity'
+        ? admission.cacheKey(req, res, method)
+        : null
+
+      if (prospectiveKey === null) {
+        this.writeHead(this.statusCode)
+        return
+      }
+
+      onResponseHeaders(method, prospectiveKey)
     }
 
     res.on = function on (type, listener) {
@@ -156,22 +258,38 @@ function compression (options) {
 
     function nocompress (msg) {
       debug('no compression: %s', msg)
+      mode = 'passthrough'
       addListeners(res, _on, listeners)
       listeners = null
+
+      // replay any application payload captured while the decision was
+      // pending, straight through the raw response
+      for (var i = 0; i < queuedWrites.length; i++) {
+        _write.call(res, toBuffer(queuedWrites[i][0], queuedWrites[i][1]))
+      }
+      queuedWrites = []
+
+      if (queuedEnd) {
+        ended = true
+        if (queuedEndChunk) {
+          _end.call(res, queuedEndChunk, queuedEndEncoding)
+        } else {
+          _end.call(res)
+        }
+      }
     }
 
     // Release the compression stream when the response closes, freeing native
     // zlib resources even if the client disconnected before it finished.
-    // Registered before onHeaders so a close before the stream exists is not
-    // missed; destroy() no-ops safely when no stream was created, and is used
-    // rather than stream.destroy() because destroy() alone leaks the zlib
-    // handle on some Node.js versions.
     _on.call(res, 'close', function onResponseClose () {
       closed = true
       destroy(stream)
     })
 
-    onHeaders(res, function onResponseHeaders () {
+    // Header decision logic. Invoked either via the on-headers hook for
+    // non-cacheable responses, or directly from prepareHead for cacheable
+    // ones so the raw head can stay unflushed while buffering.
+    function onResponseHeaders (method, prospectiveKey) {
       // determine if request is filtered
       if (!filter(req, res)) {
         nocompress('filtered')
@@ -186,6 +304,37 @@ function compression (options) {
 
       // vary
       vary(res, 'Accept-Encoding')
+
+      // negotiation failed
+      if (!method || method === 'identity') {
+        nocompress('not acceptable')
+        return
+      }
+
+      // cache lookup
+      key = prospectiveKey || admission.cacheKey(req, res, method)
+      if (key !== null) {
+        var entry = cache.get(key)
+        if (entry !== null) {
+          debug('cache hit: %s', key)
+          mode = 'hit'
+          addListeners(res, _on, listeners)
+          listeners = null
+          res.setHeader('Content-Encoding', method)
+          for (var headerName in entry.headers) {
+            if (res.getHeader(headerName) == null) {
+              res.setHeader(headerName, entry.headers[headerName])
+            }
+          }
+          res.setHeader('Content-Length', String(entry.body.length))
+          servedFromCache = true
+          ended = true
+          flushHead()
+          _write.call(res, entry.body)
+          _end.call(res)
+          return
+        }
+      }
 
       // content-length below threshold
       if (Number(res.getHeader('Content-Length')) < threshold || length < threshold) {
@@ -207,19 +356,12 @@ function compression (options) {
         return
       }
 
-      // compression method
-      var negotiator = new Negotiator(req)
-      var method = negotiator.encoding(SUPPORTED_ENCODING, PREFERRED_ENCODING)
-
-      // if no method is found, use the default encoding
-      if (!req.headers['accept-encoding'] && encodingSupported.indexOf(enforceEncoding) !== -1) {
-        method = enforceEncoding
-      }
-
-      // negotiation failed
-      if (!method || method === 'identity') {
-        nocompress('not acceptable')
-        return
+      var cacheable = key !== null
+      if (cacheable) {
+        mode = 'buffered'
+        cachedChunks = []
+      } else {
+        mode = 'compress'
       }
 
       // compression stream
@@ -230,36 +372,81 @@ function compression (options) {
           ? zlib.createBrotliCompress(optsBrotli)
           : zlib.createDeflate(opts)
 
-      // the response already closed before the stream was created, so the
-      // close listener above has already run. Release the stream now and drop
-      // the reference so later writes fall back to the raw response.
       if (closed) {
         destroy(stream)
         stream = null
         return
       }
 
-      // add buffered listeners to stream
       addListeners(stream, stream.on, listeners)
 
-      // header fields
       res.setHeader('Content-Encoding', method)
       res.removeHeader('Content-Length')
 
-      // compression
       stream.on('data', function onStreamData (chunk) {
+        if (cachedChunks) {
+          cachedChunks.push(chunk)
+          return
+        }
+
         if (_write.call(res, chunk) === false) {
           stream.pause()
         }
       })
 
       stream.on('end', function onStreamEnd () {
+        if (cachedChunks) {
+          var body = Buffer.concat(cachedChunks)
+          var cachedHeaders = {
+            'Content-Type': res.getHeader('Content-Type')
+          }
+          var cacheControl = res.getHeader('Cache-Control')
+          if (cacheControl) {
+            cachedHeaders['Cache-Control'] = cacheControl
+          }
+          var etag = res.getHeader('ETag')
+          if (etag) {
+            cachedHeaders.ETag = etag
+          }
+          var lastModified = res.getHeader('Last-Modified')
+          if (lastModified) {
+            cachedHeaders['Last-Modified'] = lastModified
+          }
+          cache.set(key, {
+            body: body,
+            headers: cachedHeaders
+          })
+
+          // restore the raw response before flushing the held head, or the
+          // buffered wrappers would swallow the compressed bytes and emit
+          // the queued application payload instead
+          res.write = _write
+          res.end = _end
+          res.setHeader('Content-Length', String(body.length))
+          flushHead()
+          _write.call(res, body)
+          _end.call(res)
+          cachedChunks = null
+          return
+        }
+
         _end.call(res)
       })
 
       _on.call(res, 'drain', function onResponseDrain () {
         stream.resume()
       })
+
+      if (cacheable) {
+        process.nextTick(flushQueued)
+      }
+    }
+
+    onHeaders(res, function onResponseHeadersHook () {
+      if (mode !== 'pending') {
+        return
+      }
+      onResponseHeaders(negotiateMethod(), null)
     })
 
     next()

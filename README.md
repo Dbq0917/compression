@@ -171,6 +171,37 @@ Default: `identity`
 
 This is the default encoding to use when the client does not specify an encoding in the request's [Accept-Encoding](https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Accept-Encoding) header.
 
+##### cacheMaxBytes
+
+Type: `Number` or `String`<br>
+Default: `128mb`
+
+Maximum total size, in bytes, of the in-memory compressed response cache.
+Any value accepted by the [bytes](https://www.npmjs.com/package/bytes)
+module may be used. Set to `0` to disable caching.
+
+Compressed representations are cached and reused across requests so the same
+body is not compressed repeatedly. A response is only cached when it:
+
+  - carries a validator (`ETag` or `Last-Modified`),
+  - is not marked `Cache-Control: private`, and
+  - does not set a `Set-Cookie` header.
+
+The cache key combines the request URL, negotiated content coding
+(`gzip`, `deflate`, or `br`) and the response validator, so a changed body
+always produces a new key and a stale representation can never be served.
+When the byte budget is exceeded, least-recently-used entries are evicted
+until the total fits again.
+
+##### cache
+
+Type: `Object`
+
+A custom cache instance implementing `get(key)`, `set(key, entry)` and
+`reset()`. Defaults to an LRU cache bounded by `cacheMaxBytes`. Each entry is
+`{ body: Buffer, headers: Object }` and is registered only after the response
+has finished compressing.
+
 #### .filter
 
 The default `filter` function. This is used to construct a custom filter

@@ -1058,6 +1058,335 @@ describe('compression()', function () {
         .expect(200, done)
     })
   })
+
+  describe('compressed response cache', function () {
+    it('should populate the cache on first response and serve cached bytes on the second', function (done) {
+      var compressCount = 0
+      var originalGzip = zlib.createGzip
+      var body = Buffer.alloc(2048, 'a')
+      var server = createServer({ threshold: 0 }, function (req, res) {
+        res.setHeader('Content-Type', 'text/plain')
+        res.setHeader('ETag', '"v1"')
+        res.end(body)
+      })
+      server.listen(0)
+
+      Object.defineProperty(zlib, 'createGzip', {
+        configurable: true,
+        value: function () {
+          compressCount++
+          return originalGzip.apply(this, arguments)
+        }
+      })
+
+      // first request compresses and registers the complete payload
+      request(server)
+        .get('/')
+        .set('Accept-Encoding', 'gzip')
+        .expect('Content-Encoding', 'gzip')
+        .expect(200, body.toString())
+        .end(function (err) {
+          if (err) return cleanup(err)
+          assert.strictEqual(compressCount, 1, 'first response compresses once')
+
+          // second request is served from the cache, no new zlib stream
+          request(server)
+            .get('/')
+            .set('Accept-Encoding', 'gzip')
+            .expect('Content-Encoding', 'gzip')
+            .expect(200, body.toString())
+            .end(function (err2) {
+              if (err2) return cleanup(err2)
+              assert.strictEqual(compressCount, 1, 'second response is served from the cache')
+              verifyWireBytes(cleanup)
+            })
+        })
+
+      // confirm the on-the-wire payload is gzip with an exact Content-Length
+      // on both the compressed first response and the cached second one
+      function verifyWireBytes (cb) {
+        var seen = 0
+        var expected = 2
+        for (var i = 0; i < expected; i++) {
+          httpGetGzip(function (err, res, chunks) {
+            if (err) return cb(err)
+            var wire = Buffer.concat(chunks)
+            assert.strictEqual(res.headers['content-encoding'], 'gzip')
+            assert.strictEqual(Number(res.headers['content-length']), wire.length)
+            assert.deepStrictEqual(zlib.gunzipSync(wire), body)
+            if (++seen === expected) {
+              cb()
+            }
+          })
+        }
+      }
+
+      function httpGetGzip (cb) {
+        var port = server.address().port
+        var req = http.request({ port: port, headers: { 'Accept-Encoding': 'gzip' } }, function (res) {
+          var chunks = []
+          res.on('data', function (chunk) { chunks.push(chunk) })
+          res.on('end', function () { cb(null, res, chunks) })
+          res.on('error', cb)
+        })
+        req.on('error', cb)
+        req.end()
+      }
+
+      function cleanup (err) {
+        Object.defineProperty(zlib, 'createGzip', {
+          configurable: true,
+          value: originalGzip
+        })
+        server.close(function () {
+          done(err)
+        })
+      }
+    })
+
+    it('should not serve stale bytes when the response validator changes', function (done) {
+      var version = 'v1'
+      var server = createServer({ threshold: 0 }, function (req, res) {
+        res.setHeader('Content-Type', 'text/plain')
+        res.setHeader('ETag', '"' + version + '"')
+        res.end(Buffer.alloc(2048, version === 'v1' ? 'a' : 'b'))
+      })
+      server.listen(0)
+
+      rawGzip(server, function (err, first) {
+        if (err) return done(err)
+
+        version = 'v2'
+        rawGzip(server, function (err2, second) {
+          if (err2) return done(err2)
+
+          assert.notDeepStrictEqual(second, first, 'new ETag yields a new key and new bytes')
+          assert.strictEqual(zlib.gunzipSync(second).toString(), Buffer.alloc(2048, 'b').toString())
+          server.close(done)
+        })
+      })
+    })
+
+    it('should not cache responses without a validator', function (done) {
+      var compressCount = 0
+      var originalGzip = zlib.createGzip
+      var server = createServer({ threshold: 0 }, function (req, res) {
+        res.setHeader('Content-Type', 'text/plain')
+        res.end(Buffer.alloc(2048, 'a'))
+      })
+
+      Object.defineProperty(zlib, 'createGzip', {
+        configurable: true,
+        value: function () {
+          compressCount++
+          return originalGzip.apply(this, arguments)
+        }
+      })
+
+      request(server)
+        .get('/')
+        .set('Accept-Encoding', 'gzip')
+        .expect(200)
+        .end(function (err) {
+          if (err) return cleanup(err)
+
+          request(server)
+            .get('/')
+            .set('Accept-Encoding', 'gzip')
+            .expect(200)
+            .end(function (err2) {
+              if (err2) return cleanup(err2)
+              assert.strictEqual(compressCount, 2, 'both responses are compressed')
+              cleanup()
+            })
+        })
+
+      function cleanup (err) {
+        Object.defineProperty(zlib, 'createGzip', {
+          configurable: true,
+          value: originalGzip
+        })
+        server.close(function () {
+          done(err)
+        })
+      }
+    })
+
+    it('should not cache private responses or responses setting a cookie', function (done) {
+      var compressCount = 0
+      var originalGzip = zlib.createGzip
+      var useCookie = false
+      var server = createServer({ threshold: 0 }, function (req, res) {
+        res.setHeader('Content-Type', 'text/plain')
+        res.setHeader('ETag', '"v1"')
+        if (useCookie) {
+          res.setHeader('Set-Cookie', 'sid=abc')
+        } else {
+          res.setHeader('Cache-Control', 'private')
+        }
+        res.end(Buffer.alloc(2048, 'a'))
+      })
+
+      Object.defineProperty(zlib, 'createGzip', {
+        configurable: true,
+        value: function () {
+          compressCount++
+          return originalGzip.apply(this, arguments)
+        }
+      })
+
+      request(server)
+        .get('/')
+        .set('Accept-Encoding', 'gzip')
+        .expect(200)
+        .end(function (err) {
+          if (err) return cleanup(err)
+
+          useCookie = true
+          request(server)
+            .get('/')
+            .set('Accept-Encoding', 'gzip')
+            .expect(200)
+            .end(function (err2) {
+              if (err2) return cleanup(err2)
+              assert.strictEqual(compressCount, 2, 'private and cookie responses are never cached')
+              cleanup()
+            })
+        })
+
+      function cleanup (err) {
+        Object.defineProperty(zlib, 'createGzip', {
+          configurable: true,
+          value: originalGzip
+        })
+        server.close(function () {
+          done(err)
+        })
+      }
+    })
+
+    it('should evict least-recently-used entries when the byte budget is exceeded', function () {
+      var cache = new compression.ResponseCache(4096)
+      var entry = function (size) {
+        return { body: Buffer.alloc(size), headers: {} }
+      }
+
+      cache.set('a', entry(2048))
+      cache.set('b', entry(2048))
+      assert.strictEqual(cache.size, 4096)
+
+      // touch "a" so "b" becomes the least-recently-used entry
+      assert.ok(cache.get('a') !== null)
+      cache.set('c', entry(2048))
+
+      assert.ok(cache.get('a') !== null, 'recently used entry retained')
+      assert.strictEqual(cache.get('b'), null, 'least-recently-used entry evicted')
+      assert.ok(cache.get('c') !== null)
+      assert.strictEqual(cache.size, 4096)
+    })
+
+    it('should not store entries larger than the byte budget', function () {
+      var cache = new compression.ResponseCache(1024)
+      cache.set('big', { body: Buffer.alloc(2048), headers: {} })
+
+      assert.strictEqual(cache.get('big'), null)
+      assert.strictEqual(cache.size, 0)
+    })
+
+    it('should not cache cacheable responses below the threshold', function (done) {
+      var compressCount = 0
+      var originalGzip = zlib.createGzip
+      var server = createServer({ threshold: 4096 }, function (req, res) {
+        res.setHeader('Content-Type', 'text/plain')
+        res.setHeader('ETag', '"v1"')
+        res.end('small')
+      })
+
+      Object.defineProperty(zlib, 'createGzip', {
+        configurable: true,
+        value: function () {
+          compressCount++
+          return originalGzip.apply(this, arguments)
+        }
+      })
+
+      request(server)
+        .get('/')
+        .set('Accept-Encoding', 'gzip')
+        .expect(shouldNotHaveHeader('Content-Encoding'))
+        .expect(200, 'small')
+        .end(function (err) {
+          if (err) return cleanup(err)
+
+          request(server)
+            .get('/')
+            .set('Accept-Encoding', 'gzip')
+            .expect(shouldNotHaveHeader('Content-Encoding'))
+            .expect(200, 'small')
+            .end(function (err2) {
+              if (err2) return cleanup(err2)
+              assert.strictEqual(compressCount, 0, 'below-threshold responses never compress')
+              cleanup()
+            })
+        })
+
+      function cleanup (err) {
+        Object.defineProperty(zlib, 'createGzip', {
+          configurable: true,
+          value: originalGzip
+        })
+        server.close(function () {
+          done(err)
+        })
+      }
+    })
+
+    it('should disable caching when cacheMaxBytes is 0', function (done) {
+      var compressCount = 0
+      var originalGzip = zlib.createGzip
+      var server = createServer({ threshold: 0, cacheMaxBytes: 0 }, function (req, res) {
+        res.setHeader('Content-Type', 'text/plain')
+        res.setHeader('ETag', '"v1"')
+        res.end(Buffer.alloc(2048, 'a'))
+      })
+
+      Object.defineProperty(zlib, 'createGzip', {
+        configurable: true,
+        value: function () {
+          compressCount++
+          return originalGzip.apply(this, arguments)
+        }
+      })
+
+      request(server)
+        .get('/')
+        .set('Accept-Encoding', 'gzip')
+        .expect(200)
+        .end(function (err) {
+          if (err) return cleanup(err)
+
+          request(server)
+            .get('/')
+            .set('Accept-Encoding', 'gzip')
+            .expect(200)
+            .end(function (err2) {
+              if (err2) return cleanup(err2)
+              assert.strictEqual(compressCount, 2, 'caching is disabled so every response compresses')
+              cleanup()
+            })
+        })
+
+      function cleanup (err) {
+        Object.defineProperty(zlib, 'createGzip', {
+          configurable: true,
+          value: originalGzip
+        })
+        server.close(function () {
+          done(err)
+        })
+      }
+    })
+  })
 })
 
 function createServer (opts, fn) {
@@ -1073,6 +1402,24 @@ function createServer (opts, fn) {
       fn(req, res)
     })
   })
+}
+
+// Issue a raw gzip request and return the unmodified on-the-wire body,
+// bypassing superagent's automatic content-encoding decompression.
+function rawGzip (server, callback) {
+  var port = server.address().port
+  var req = http.request({ port: port, headers: { 'Accept-Encoding': 'gzip' } }, function (res) {
+    var chunks = []
+    res.on('data', function (chunk) {
+      chunks.push(chunk)
+    })
+    res.on('end', function () {
+      callback(null, Buffer.concat(chunks), res)
+    })
+    res.on('error', callback)
+  })
+  req.on('error', callback)
+  req.end()
 }
 
 // Assert that the compression stream is destroyed when the response closes
